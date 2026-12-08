@@ -340,6 +340,25 @@ async def list_folders(request: Request, authorization: str = Header(None)):
 
         result = [{"id": r["id"], "name": r["name"], "emoji": r["emoji"]} for r in rows]
         result.extend(extra.values())
+        try:
+            async with db.execute(
+                "SELECT client_id, data, updated_at FROM synced_folders WHERE user_id=? AND is_deleted=0 ORDER BY updated_at DESC",
+                (user_id,)
+            ) as cur:
+                synced_rows = await cur.fetchall()
+            for sr in synced_rows:
+                fd = json.loads(sr["data"])
+                result.append({
+                    "id": sr["client_id"],
+                    "group_id": sr["client_id"],
+                    "name": fd.get("name", ""),
+                    "emoji": fd.get("emoji", "📁"),
+                    "color": fd.get("color", "#1A73E8"),
+                    "is_enabled": bool(fd.get("isEnabled", True)),
+                    "updated_at": sr["updated_at"],
+                })
+        except Exception:
+            pass
         return {"folders": result}
     finally:
         await db.close()

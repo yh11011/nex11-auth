@@ -20,6 +20,7 @@
 
 每輪修改後核對並新增一筆，最多 20 筆，最新在前；純討論與唯讀查詢不新增。
 
+- 2026-12-08：擴充遠端 MCP 工具與群組同步（`synced_folders`、一次到位 `setup_alarm_group`、群組總開關有效版本驗證、非破壞性 `cancel_alarms` 與批次操作，支援 `capabilities=3`）；既有 OAuth／舊版同步相容性維持不變。
 - 2026-10-04：Study 新增獨立筆記管理 scope 與授權說明，既有權杖維持原權限；路徑不變。
 - 2026-10-03：OAuth 新增 Study resource 與獨立讀取／摘要權限、loopback 服務驗證；隔離鬧鐘權杖並保留其 Premium 限制。
 - 2026-10-01：新增手機全鬧鐘排程回報、版本綁定的 MCP 庫存統計及 GitHub Beta 更新資訊端點；既有 OAuth／同步路徑不變。

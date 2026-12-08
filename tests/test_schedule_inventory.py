@@ -19,7 +19,7 @@ async def test_phone_created_alarm_and_per_device_evidence(env):
     await db.execute('INSERT INTO synced_alarms(user_id,client_id,data,updated_at,is_deleted) VALUES(?,?,?,?,0)',(1,'phone-alarm',json.dumps({'hour':7,'minute':0,'isEnabled':True}),100))
     await db.commit(); await db.close()
     before=await ai.alarm_inventory(1)
-    assert before['summary']=={'registered_device_count':2,'cloud_alarm_count':1,'enabled_alarm_count':1}
+    assert before['summary']=={'registered_device_count':2,'group_count':0,'cloud_alarm_count':1,'enabled_alarm_count':1}
     assert all(d['unconfirmed_count']==1 and d['scheduled_count']==0 for d in before['devices'])
     assert (await upload(env,first,'phone-alarm',100)).status_code==200
     assert (await upload(env,second,'phone-alarm',100,'fallback')).status_code==200

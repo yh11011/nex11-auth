@@ -98,7 +98,11 @@ async def exercise_mcp(env):
     init=await env.post('/mcp',headers=headers,json={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
     assert init.status_code==200,init.text
     result=await env.post('/mcp',headers=headers,json={"jsonrpc":"2.0","id":2,"method":"tools/list"})
-    assert {t['name'] for t in result.json()['result']['tools']}=={'list_alarms','create_alarm','update_alarm','delete_alarm','get_delivery_status'}
+    assert {t['name'] for t in result.json()['result']['tools']}=={
+        'list_alarms','list_groups','create_alarm','create_alarms','update_alarm',
+        'cancel_alarms','delete_alarm','delete_alarms','setup_alarm_group',
+        'update_group','delete_group','get_delivery_status',
+    }
     anonymous=await env.post('/mcp',json={})
     assert anonymous.status_code==401
     assert 'resource_metadata' in anonymous.headers['www-authenticate']

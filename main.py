@@ -374,9 +374,17 @@ class AlarmSyncItem(BaseModel):
     is_deleted: bool = False
 
 
+class FolderSyncItem(BaseModel):
+    client_id: str
+    data: dict
+    updated_at: int   # Unix ms
+    is_deleted: bool = False
+
+
 class AlarmSyncRequest(BaseModel):
     capabilities: int = 1
     alarms: list[AlarmSyncItem]
+    folders: list[FolderSyncItem] = []
 
 
 async def _require_premium(user_id: int):
@@ -423,6 +431,25 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
     await _require_premium(user_id)
     db = await get_db()
     try:
+        if req.capabilities >= 3 and req.folders:
+            for folder in req.folders:
+                async with db.execute(
+                    "SELECT updated_at FROM synced_folders WHERE user_id = ? AND client_id = ?",
+                    (user_id, folder.client_id)
+                ) as cur:
+                    existing_folder = await cur.fetchone()
+                folder_json = json.dumps(folder.data, ensure_ascii=False)
+                if existing_folder is None:
+                    await db.execute(
+                        "INSERT INTO synced_folders (user_id, client_id, data, updated_at, is_deleted) VALUES (?,?,?,?,?)",
+                        (user_id, folder.client_id, folder_json, folder.updated_at, int(folder.is_deleted))
+                    )
+                elif folder.updated_at > existing_folder["updated_at"]:
+                    await db.execute(
+                        "UPDATE synced_folders SET data=?, updated_at=?, is_deleted=? WHERE user_id=? AND client_id=?",
+                        (folder_json, folder.updated_at, int(folder.is_deleted), user_id, folder.client_id)
+                    )
+
         for item in req.alarms:
             # 查詢伺服器現有版本
             async with db.execute(
@@ -431,7 +458,13 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
             ) as cur:
                 existing = await cur.fetchone()
 
-            data_json = json.dumps(item.data, ensure_ascii=False)
+            item_data = dict(item.data)
+            if existing is not None and req.capabilities < 3 and not item.is_deleted:
+                existing_data = json.loads(existing["data"])
+                if existing_data.get("folderClientId") and "folderClientId" not in item_data:
+                    item_data["folderClientId"] = existing_data["folderClientId"]
+
+            data_json = json.dumps(item_data, ensure_ascii=False)
 
             if existing is None:
                 # 新增
@@ -467,6 +500,22 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
             }
             for r in rows if req.capabilities >= 2 or not json.loads(r["data"]).get("scheduledDate")
         ]}
+        if req.capabilities >= 3:
+            async with db.execute(
+                "SELECT client_id, data, updated_at, is_deleted FROM synced_folders WHERE user_id = ?",
+                (user_id,)
+            ) as cur:
+                folder_rows = await cur.fetchall()
+            response["folders"] = [
+                {
+                    "client_id": fr["client_id"],
+                    "data": json.loads(fr["data"]),
+                    "updated_at": fr["updated_at"],
+                    "is_deleted": bool(fr["is_deleted"])
+                }
+                for fr in folder_rows
+            ]
+        return response
     finally:
         await db.close()
 
