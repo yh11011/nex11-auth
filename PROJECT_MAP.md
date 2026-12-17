@@ -20,6 +20,9 @@
 
 每輪修改後核對並新增一筆，最多 20 筆，最新在前；純討論與唯讀查詢不新增。
 
+- 2026-12-17：OAuth 新增 AI Manager 資源（`https://nex11.me/ai/mcp`、`ai.read` / `ai.write`）、擁有者（`AI_MANAGER_OWNER_SUB`）限定守門與 loopback `/oauth/introspect-ai` 驗證端點，補齊 `tests/test_ai_manager_oauth.py`。
+- 2026-12-10：`app_updates.py` 改為同時比對本機 `/var/www/alarm.nex11.me/downloads/latest.json` 與 GitHub Releases 的 `version_code` 取較新版（同版本優先本站下載；GitHub 無法連線時自動回退本機版本，並每 5 分鐘重驗一次）。
+- 2026-12-10：`app_updates.py` 優先驗證並提供 `/var/www/alarm.nex11.me/downloads/latest.json` 自架正式簽章版本（自動依 mtime 更新快取，無本機 manifest 時回退 GitHub Releases）。
 - 2026-12-08：擴充遠端 MCP 工具與群組同步（`synced_folders`、一次到位 `setup_alarm_group`、群組總開關有效版本驗證、非破壞性 `cancel_alarms` 與批次操作，支援 `capabilities=3`）；既有 OAuth／舊版同步相容性維持不變。
 - 2026-10-04：Study 新增獨立筆記管理 scope 與授權說明，既有權杖維持原權限；路徑不變。
 - 2026-10-03：OAuth 新增 Study resource 與獨立讀取／摘要權限、loopback 服務驗證；隔離鬧鐘權杖並保留其 Premium 限制。

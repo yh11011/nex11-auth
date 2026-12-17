@@ -27,8 +27,11 @@ from ai_delivery import BASE, RESOURCE, premium
 router = APIRouter(prefix="/oauth", tags=["OAuth 2.0"])
 
 STUDY_RESOURCE = "https://nex11.me/study/mcp"
+AI_RESOURCE = "https://nex11.me/ai/mcp"
+AI_OWNER_ID = int(os.environ.get("AI_MANAGER_OWNER_SUB", "1"))
 RESOURCE_SCOPES = {RESOURCE: {"alarm:read", "alarm:write"},
-                   STUDY_RESOURCE: {"study:read", "study:summary:write", "study:notes:write"}}
+                   STUDY_RESOURCE: {"study:read", "study:summary:write", "study:notes:write"},
+                   AI_RESOURCE: {"ai.read", "ai.write"}}
 VALID_SCOPES = set().union(*RESOURCE_SCOPES.values())
 
 
@@ -175,7 +178,7 @@ async def oauth_authorize_page(
     request: Request,
     client_id: str = Query(...),
     redirect_uri: str = Query(...),
-    scope: str = Query(default="alarm:read alarm:write"),
+    scope: str = Query(default=""),
     state: str = Query(default=""),
     code_challenge: str = Query(default=""),
     code_challenge_method: str = Query(default="S256"),
@@ -198,6 +201,14 @@ async def oauth_authorize_page(
     if not redirect_matches(redirect_uri, client["redirect_uris"]):
         raise HTTPException(400, "redirect_uri not registered for this client")
 
+    if not scope.strip():
+        if resource == AI_RESOURCE:
+            scope = "ai.read ai.write"
+        elif resource == STUDY_RESOURCE:
+            scope = "study:read study:summary:write study:notes:write"
+        else:
+            scope = "alarm:read alarm:write"
+
     # Validate requested scopes
     requested = set(scope.split())
     if not requested.issubset(VALID_SCOPES):
@@ -205,10 +216,12 @@ async def oauth_authorize_page(
 
     validate_authorization(scope, code_challenge, code_challenge_method, resource)
     page = (Path(__file__).parent / "static" / "oauth-authorize.html").read_text(encoding="utf-8")
+    service_name = "AI Manager" if resource == AI_RESOURCE else ("Study" if resource == STUDY_RESOURCE else "NexAlarm")
+    data_label = "AI 派工與計畫控制" if resource == AI_RESOURCE else ("學習資料" if resource == STUDY_RESOURCE else "鬧鐘")
     # Server-side substitution so values are always correct even if JS params differ
     page = (page
-        .replace("__SERVICE__", "Study" if resource == STUDY_RESOURCE else "NexAlarm")
-        .replace("__DATA_LABEL__", "學習資料" if resource == STUDY_RESOURCE else "鬧鐘")
+        .replace("__SERVICE__", service_name)
+        .replace("__DATA_LABEL__", data_label)
         .replace("__CLIENT_ID__",             urllib.parse.quote(client_id, safe=""))
         .replace("__CLIENT_NAME_HTML__", html.escape(client["client_name"]))
         .replace("__CLIENT_NAME__", html.escape(client["client_name"], quote=True))
@@ -246,6 +259,8 @@ async def oauth_authorize_confirm(req: OAuthApproveRequest, request: Request):
     validate_authorization(req.scope, req.code_challenge or "", req.code_challenge_method or "", req.resource)
     if req.resource == RESOURCE:
         await premium(user_id)
+    if req.resource == AI_RESOURCE and int(user_id) != AI_OWNER_ID:
+        raise HTTPException(403, "Only the AI Manager owner can authorize this resource")
     # Generate single-use auth code (valid 10 minutes)
     raw_code  = secrets.token_urlsafe(32)
     code_hash = _sha256_hex(raw_code)
@@ -313,6 +328,8 @@ async def oauth_token(request: Request):
             user = await (await db.execute("SELECT is_premium FROM users WHERE id=?",(row["user_id"],))).fetchone()
             if not user or not user["is_premium"]:
                 raise HTTPException(403,"Premium required for AI integration")
+        if req.resource == AI_RESOURCE and int(row["user_id"]) != AI_OWNER_ID:
+            raise HTTPException(403, "Only the AI Manager owner can access this resource")
         raw = "nxai_" + secrets.token_urlsafe(32)
         ttl = 3600 if req.resource else 90*24*3600
         await db.execute("INSERT INTO oauth_tokens(token_hash,client_id,user_id,scope,expires_at,revoked,resource) VALUES (?,?,?,?,?,0,?)",(_sha256_hex(raw),req.client_id,row["user_id"],row["scope"],now+ttl*1000,req.resource))
@@ -405,5 +422,43 @@ async def introspect_study(body: StudyIntrospection, request: Request, authoriza
             (_sha256_hex(body.token),STUDY_RESOURCE,int(time.time()*1000)))).fetchone()
         from fastapi.responses import JSONResponse
         return JSONResponse({"active":False} if not row else {"active":True,"sub":str(row["user_id"]),"scope":row["scope"],"resource":STUDY_RESOURCE,"exp":row["expires_at"]//1000}, headers={"Cache-Control":"no-store"})
+    finally:
+        await db.close()
+
+
+@router.post("/introspect-ai", include_in_schema=False)
+async def introspect_ai(body: StudyIntrospection, request: Request, authorization: str = Header(default="")):
+    """Only the loopback AI Manager service can introspect AI-Manager-bound tokens."""
+    from jose import jwt, JWTError
+    try:
+        if request.client.host not in {"127.0.0.1", "::1"} or not authorization.startswith("Bearer "):
+            raise ValueError()
+        claims = jwt.decode(authorization[7:], os.environ["JWT_SECRET_KEY"], algorithms=["HS256"],
+                            audience="ai-introspection", options={"require_exp": True, "require_iat": True})
+        if claims.get("token_hash") != _sha256_hex(body.token) or not 0 <= int(time.time()) - claims["iat"] <= 30:
+            raise ValueError()
+    except (JWTError, ValueError, KeyError, TypeError):
+        raise HTTPException(401, "Service authentication required")
+    db = await get_db()
+    try:
+        row = await (await db.execute(
+            "SELECT t.user_id,t.client_id,t.scope,t.expires_at FROM oauth_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.token_hash=? AND t.resource=? AND t.revoked=0 AND t.expires_at>?",
+            (_sha256_hex(body.token), AI_RESOURCE, int(time.time() * 1000)),
+        )).fetchone()
+        from fastapi.responses import JSONResponse
+        if not row or int(row["user_id"]) != AI_OWNER_ID:
+            return JSONResponse({"active": False}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {
+                "active": True,
+                "sub": str(row["user_id"]),
+                "client_id": row["client_id"],
+                "scope": row["scope"],
+                "resource": AI_RESOURCE,
+                "exp": row["expires_at"] // 1000,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
     finally:
         await db.close()
