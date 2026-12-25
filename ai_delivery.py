@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+import calendar
 from datetime import date
 
 from fastapi import APIRouter, Header, HTTPException
@@ -141,6 +142,7 @@ FIELDS = {
     "minute": "minute",
     "repeat_days": "repeatDays",
     "date": "scheduledDate",
+    "dates": "scheduledDates",
     "is_enabled": "isEnabled",
     "snooze_enabled": "snoozeEnabled",
     "snooze_delay": "snoozeDelay",
@@ -154,11 +156,34 @@ FIELDS = {
 COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
+def _normalize_iso_dates(values, *, field_name="dates", max_count=366):
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise HTTPException(400, f"{field_name} must be a list of YYYY-MM-DD strings")
+    if len(values) > max_count:
+        raise HTTPException(400, f"{field_name} supports at most {max_count} dates")
+    normalized = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            raise HTTPException(400, f"Each item in {field_name} must be YYYY-MM-DD")
+        try:
+            parsed = date.fromisoformat(raw)
+            if parsed.isoformat() != raw:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise HTTPException(400, f"Each item in {field_name} must be YYYY-MM-DD")
+        normalized.add(parsed.isoformat())
+    return sorted(normalized)
+
+
 def default_alarm_data():
     return {
         "title": "",
         "isEnabled": True,
         "repeatDays": [],
+        "scheduledDate": None,
+        "scheduledDates": [],
         "volume": 80,
         "snoozeEnabled": True,
         "snoozeDelay": 10,
@@ -176,6 +201,10 @@ def default_folder_data():
         "emoji": "📁",
         "color": "#1A73E8",
         "isEnabled": True,
+        "autoScheduleEnabled": False,
+        "autoScheduleMode": "weekdays",
+        "autoActiveDays": [],
+        "autoActiveDates": [],
     }
 
 
@@ -196,6 +225,30 @@ def validate_folder(data):
         raise HTTPException(400, "Invalid group is_enabled")
     data["isEnabled"] = data.get("isEnabled", True)
 
+    auto_enabled = data.get("autoScheduleEnabled", False)
+    if type(auto_enabled) is not bool:
+        raise HTTPException(400, "Invalid group auto_schedule_enabled")
+    data["autoScheduleEnabled"] = auto_enabled
+
+    auto_mode = data.get("autoScheduleMode", "weekdays")
+    if auto_mode not in ("weekdays", "dates"):
+        raise HTTPException(400, "auto_schedule_mode must be 'weekdays' or 'dates'")
+    data["autoScheduleMode"] = auto_mode
+
+    auto_days = data.get("autoActiveDays", [])
+    if not isinstance(auto_days, list) or len(auto_days) > 7 or any(type(d) is not int or not 1 <= d <= 7 for d in auto_days):
+        raise HTTPException(400, "auto_active_days must contain weekdays 1-7")
+    data["autoActiveDays"] = sorted(set(auto_days))
+
+    auto_dates = _normalize_iso_dates(data.get("autoActiveDates", []), field_name="auto_active_dates")
+    data["autoActiveDates"] = auto_dates
+
+    if auto_enabled:
+        if auto_mode == "dates" and not auto_dates:
+            raise HTTPException(400, "auto_active_dates cannot be empty when auto_schedule_mode is 'dates'")
+        if auto_mode == "weekdays" and not data["autoActiveDays"]:
+            raise HTTPException(400, "auto_active_days cannot be empty when auto_schedule_mode is 'weekdays'")
+
 
 def validate(data):
     if not isinstance(data.get("title", ""), str) or len(data.get("title", "")) > 100:
@@ -214,15 +267,38 @@ def validate(data):
     days = data.get("repeatDays", [])
     if not isinstance(days, list) or len(days) > 7 or any(type(d) is not int or not 1 <= d <= 7 for d in days) or len(set(days)) != len(days):
         raise HTTPException(400, "repeat_days must contain unique weekdays 1-7")
-    if data.get("scheduledDate"):
+
+    single_date = data.get("scheduledDate")
+    if single_date is not None:
         try:
-            parsed = date.fromisoformat(data["scheduledDate"])
-            if parsed.isoformat() != data["scheduledDate"]:
+            parsed = date.fromisoformat(single_date)
+            if parsed.isoformat() != single_date:
                 raise ValueError()
         except (ValueError, TypeError):
             raise HTTPException(400, "date must be YYYY-MM-DD")
+
+    raw_dates = data.get("scheduledDates")
+    if raw_dates is not None:
+        normalized_dates = _normalize_iso_dates(raw_dates, field_name="dates")
+    elif single_date is not None:
+        normalized_dates = [single_date]
+    else:
+        normalized_dates = []
+
+    if single_date is not None and not normalized_dates:
+        normalized_dates = [single_date]
+
+    if normalized_dates:
         if days:
-            raise HTTPException(400, "date and repeat_days are mutually exclusive")
+            raise HTTPException(400, "date/dates and repeat_days are mutually exclusive")
+        data["scheduledDates"] = normalized_dates
+        today_iso = date.today().isoformat()
+        next_or_last = next((d for d in normalized_dates if d >= today_iso), normalized_dates[-1])
+        data["scheduledDate"] = next_or_last
+    else:
+        data["scheduledDates"] = []
+        data["scheduledDate"] = None
+
     for key in ("isEnabled", "snoozeEnabled", "vibrateOnly", "keepAfterRinging"):
         if key not in data:
             data[key] = default_alarm_data()[key]
@@ -326,7 +402,12 @@ async def _record_operation_and_receipts(db, user_id, primary_cid, version, acti
     for device in devices:
         cap = device["capabilities"]
         if cap < min_capability:
-            reason = "App update required for group/batch operations" if min_capability >= 3 else "App update required for dated alarms"
+            if min_capability >= 4:
+                reason = "App update required for multi-date / calendar shift scheduling"
+            elif min_capability >= 3:
+                reason = "App update required for group/batch operations"
+            else:
+                reason = "App update required for dated alarms"
             receipt_status = "failed"
         elif requires_date_cap and cap < 2:
             reason = "App update required for dated alarms"
@@ -341,9 +422,12 @@ async def _record_operation_and_receipts(db, user_id, primary_cid, version, acti
     return op, devices
 
 
-def _apply_alarm_fields(data, arguments, folders_map):
+def _apply_alarm_fields(data, arguments, folders_map, *, is_create=False):
     if "group_id" in arguments and "group_name" in arguments and arguments["group_id"] is not None and arguments["group_name"] is not None:
         raise HTTPException(400, "Specify either group_id or group_name, not both")
+    if "date" in arguments and "dates" in arguments and arguments["date"] is not None and arguments["dates"] is not None:
+        raise HTTPException(400, "Specify either date or dates, not both")
+    dated_changed_to_non_empty = False
     for k, v in arguments.items():
         if k == "group_name":
             if v is None:
@@ -356,7 +440,25 @@ def _apply_alarm_fields(data, arguments, folders_map):
             raise HTTPException(400, f"Unsupported field: {k}")
         if k == "group_id" and v is not None:
             _resolve_group_from_map(folders_map, group_id=v, required=True)
+        if k == "date":
+            data["scheduledDate"] = v
+            data["scheduledDates"] = [v] if v else []
+            dated_changed_to_non_empty = bool(v)
+            continue
+        if k == "dates":
+            if v is None:
+                data["scheduledDates"] = []
+                data["scheduledDate"] = None
+            else:
+                data["scheduledDates"] = v
+                data["scheduledDate"] = None
+                dated_changed_to_non_empty = bool(v)
+            continue
         data[FIELDS[k]] = v
+    # Default dated alarms to keepAfterRinging=True only on creation or when explicitly assigning date(s),
+    # so update_alarm does not overwrite a user's explicit keep_after_ringing=False.
+    if "keep_after_ringing" not in arguments and (is_create or dated_changed_to_non_empty) and (data.get("scheduledDate") or data.get("scheduledDates")):
+        data["keepAfterRinging"] = True
 
 
 async def mutate(user_id, action, arguments, client_id=None, idempotency_key=None):
@@ -376,7 +478,7 @@ async def mutate(user_id, action, arguments, client_id=None, idempotency_key=Non
             if not row:
                 raise HTTPException(404, "Alarm not found")
         data = json.loads(row["data"]) if row else default_alarm_data()
-        _apply_alarm_fields(data, arguments, folders_map)
+        _apply_alarm_fields(data, arguments, folders_map, is_create=(action == "create"))
         if action != "delete":
             validate(data)
         now = max(int(time.time() * 1000), (row["updated_at"] + 1) if row else 0)
@@ -387,11 +489,12 @@ async def mutate(user_id, action, arguments, client_id=None, idempotency_key=Non
         else:
             await db.execute("UPDATE synced_alarms SET data=?,updated_at=?,is_deleted=? WHERE user_id=? AND client_id=?", (json.dumps(data, ensure_ascii=False), now, int(action == "delete"), user_id, cid))
         group_linked = bool(data.get("folderClientId")) or bool(row and json.loads(row["data"]).get("folderClientId"))
-        min_cap = 3 if group_linked else (2 if data.get("scheduledDate") else 1)
+        multi_date = len(data.get("scheduledDates") or []) > 1
+        min_cap = 4 if multi_date else (3 if group_linked else (2 if data.get("scheduledDate") else 1))
         payload = {"client_id": cid, "data": data, "updated_at": now, "is_deleted": action == "delete"}
         op, devices = await _record_operation_and_receipts(
             db, user_id, cid, now, action, payload, idempotency_key, fingerprint,
-            min_capability=min_cap, requires_date_cap=bool(data.get("scheduledDate")),
+            min_capability=min_cap, requires_date_cap=bool(data.get("scheduledDate") or data.get("scheduledDates")),
         )
         await db.commit()
     finally:
@@ -402,6 +505,17 @@ async def mutate(user_id, action, arguments, client_id=None, idempotency_key=Non
 
 
 def _compute_bundle_expected_mode(db_folders_map, bundle_folders, bundle_alarms, affected_alarm_rows):
+    # Groups with autoScheduleEnabled evaluate on-device in each phone's local timezone (may be scheduled or cancelled today).
+    for bf in bundle_folders:
+        if not bf.get("is_deleted") and bf.get("data", {}).get("autoScheduleEnabled"):
+            return "auto"
+    for a in (*bundle_alarms, *affected_alarm_rows):
+        if a.get("is_deleted"):
+            continue
+        gid = a.get("data", {}).get("folderClientId")
+        folder = db_folders_map.get(gid) if gid else None
+        if folder and not folder.get("is_deleted") and folder.get("data", {}).get("autoScheduleEnabled"):
+            return "auto"
     active_count = 0
     cancel_count = 0
     seen = set()
@@ -430,8 +544,8 @@ def _compute_bundle_expected_mode(db_folders_map, bundle_folders, bundle_alarms,
 
 async def create_alarms_batch(user_id, alarms_specs, idempotency_key=None):
     await premium(user_id)
-    if not alarms_specs or len(alarms_specs) > 20:
-        raise HTTPException(400, "alarms must contain 1 to 20 items")
+    if not alarms_specs or len(alarms_specs) > 31:
+        raise HTTPException(400, "alarms must contain 1 to 31 items")
     fingerprint = hashlib.sha256(json.dumps(["create_alarms", alarms_specs], sort_keys=True).encode()).hexdigest()
     db = await get_db()
     devices = []
@@ -444,11 +558,13 @@ async def create_alarms_batch(user_id, alarms_specs, idempotency_key=None):
         now = int(time.time() * 1000)
         bundle_alarms = []
         requires_date = False
+        requires_cap4 = False
         for spec in alarms_specs:
             data = default_alarm_data()
-            _apply_alarm_fields(data, spec, folders_map)
+            _apply_alarm_fields(data, spec, folders_map, is_create=True)
             validate(data)
-            requires_date = requires_date or bool(data.get("scheduledDate"))
+            requires_date = requires_date or bool(data.get("scheduledDate") or data.get("scheduledDates"))
+            requires_cap4 = requires_cap4 or len(data.get("scheduledDates") or []) > 1
             cid = str(uuid.uuid4())
             data["createdAt"] = now
             await db.execute(
@@ -465,7 +581,7 @@ async def create_alarms_batch(user_id, alarms_specs, idempotency_key=None):
         }
         op, devices = await _record_operation_and_receipts(
             db, user_id, bundle_alarms[0]["client_id"], now, "create_alarms", payload,
-            idempotency_key, fingerprint, min_capability=3, requires_date_cap=requires_date,
+            idempotency_key, fingerprint, min_capability=4 if requires_cap4 else 3, requires_date_cap=requires_date,
         )
         await db.commit()
     finally:
@@ -604,18 +720,23 @@ async def delete_alarms_batch(user_id, client_ids, idempotency_key=None):
 
 def _merge_group_alarm_spec(defaults, item):
     merged = dict(defaults or {})
-    # Handle date vs repeat_days override cleanly so group defaults or stale alarm fields don't collide.
-    if item.get("date") is not None and "repeat_days" not in item:
+    # Handle date/dates vs repeat_days override cleanly so group defaults or stale alarm fields don't collide.
+    if (item.get("date") is not None or item.get("dates") is not None) and "repeat_days" not in item:
         merged["repeat_days"] = []
-    elif item.get("repeat_days") and "date" not in item:
+        if item.get("dates") is not None:
+            merged.pop("date", None)
+        elif item.get("date") is not None:
+            merged.pop("dates", None)
+    elif item.get("repeat_days") and "date" not in item and "dates" not in item:
         merged["date"] = None
+        merged.pop("dates", None)
     for k, v in item.items():
         if k == "client_id":
             continue
         merged[k] = v
-    if merged.get("date") is not None and "repeat_days" not in merged:
+    if (merged.get("date") is not None or merged.get("dates") is not None) and "repeat_days" not in merged:
         merged["repeat_days"] = []
-    elif merged.get("repeat_days") and "date" not in merged:
+    elif merged.get("repeat_days") and "date" not in merged and "dates" not in merged:
         merged["date"] = None
     return merged
 
@@ -629,6 +750,10 @@ async def setup_alarm_group_op(
     emoji=None,
     color=None,
     is_enabled=None,
+    auto_schedule_enabled=None,
+    auto_schedule_mode=None,
+    auto_active_days=None,
+    auto_active_dates=None,
     defaults=None,
     unlisted_action="keep",
     idempotency_key=None,
@@ -647,6 +772,7 @@ async def setup_alarm_group_op(
         seen_times.add(hm)
     req_obj = [
         "setup_alarm_group", name, group_id, emoji, color, is_enabled,
+        auto_schedule_enabled, auto_schedule_mode, auto_active_days, auto_active_dates,
         defaults, alarms, unlisted_action,
     ]
     fingerprint = hashlib.sha256(json.dumps(req_obj, sort_keys=True).encode()).hexdigest()
@@ -675,6 +801,20 @@ async def setup_alarm_group_op(
             fdata["color"] = color
         if is_enabled is not None:
             fdata["isEnabled"] = is_enabled
+        if auto_schedule_enabled is not None:
+            fdata["autoScheduleEnabled"] = auto_schedule_enabled
+        if auto_schedule_mode is not None:
+            fdata["autoScheduleMode"] = auto_schedule_mode
+        if auto_active_days is not None:
+            fdata["autoActiveDays"] = auto_active_days
+            if auto_schedule_mode is None and auto_active_dates is None and auto_active_days:
+                fdata["autoScheduleMode"] = "weekdays"
+        if auto_active_dates is not None:
+            fdata["autoActiveDates"] = auto_active_dates
+            if auto_schedule_mode is None and auto_active_dates:
+                fdata["autoScheduleMode"] = "dates"
+            if auto_schedule_enabled is None and auto_active_dates:
+                fdata["autoScheduleEnabled"] = True
         validate_folder(fdata)
         # Ensure unique active group name (case-insensitive)
         name_key = fdata["name"].casefold()
@@ -727,7 +867,7 @@ async def setup_alarm_group_op(
                         base_data, prev_ver = dict(edata), ever
                         break
             data = base_data if base_data is not None else default_alarm_data()
-            _apply_alarm_fields(data, merged, folders_map)
+            _apply_alarm_fields(data, merged, folders_map, is_create=(base_data is None))
             data["folderClientId"] = gid
             validate(data)
             requires_date = requires_date or bool(data.get("scheduledDate"))
@@ -781,9 +921,13 @@ async def setup_alarm_group_op(
             "alarms": bundle_alarms,
             "expected_mode": expected_mode,
         }
+        requires_cap4 = (
+            (fdata.get("autoScheduleEnabled") and fdata.get("autoScheduleMode") == "dates")
+            or any(len(a["data"].get("scheduledDates") or []) > 1 for a in bundle_alarms)
+        )
         op, devices = await _record_operation_and_receipts(
             db, user_id, gid, now, "setup_alarm_group", payload,
-            idempotency_key, fingerprint, min_capability=3, requires_date_cap=requires_date,
+            idempotency_key, fingerprint, min_capability=4 if requires_cap4 else 3, requires_date_cap=requires_date,
         )
         await db.commit()
     finally:
@@ -795,7 +939,10 @@ async def setup_alarm_group_op(
 async def update_group_op(user_id, *, group_id=None, group_name=None, changes=None, idempotency_key=None):
     await premium(user_id)
     changes = changes or {}
-    allowed = {"name", "emoji", "color", "is_enabled"}
+    allowed = {
+        "name", "emoji", "color", "is_enabled",
+        "auto_schedule_enabled", "auto_schedule_mode", "auto_active_days", "auto_active_dates",
+    }
     unknown = set(changes) - allowed
     if unknown:
         raise HTTPException(400, f"Unsupported group field(s): {', '.join(sorted(unknown))}")
@@ -821,6 +968,14 @@ async def update_group_op(user_id, *, group_id=None, group_name=None, changes=No
             fdata["color"] = changes["color"]
         if "is_enabled" in changes:
             fdata["isEnabled"] = changes["is_enabled"]
+        if "auto_schedule_enabled" in changes:
+            fdata["autoScheduleEnabled"] = changes["auto_schedule_enabled"]
+        if "auto_schedule_mode" in changes:
+            fdata["autoScheduleMode"] = changes["auto_schedule_mode"]
+        if "auto_active_days" in changes:
+            fdata["autoActiveDays"] = changes["auto_active_days"]
+        if "auto_active_dates" in changes:
+            fdata["autoActiveDates"] = changes["auto_active_dates"]
         validate_folder(fdata)
         name_key = fdata["name"].casefold()
         for other_id, other in folders_map.items():
@@ -847,9 +1002,114 @@ async def update_group_op(user_id, *, group_id=None, group_name=None, changes=No
             "alarms": [],
             "expected_mode": expected_mode,
         }
+        requires_cap4 = fdata.get("autoScheduleMode") == "dates" and bool(fdata.get("autoActiveDates"))
         op, devices = await _record_operation_and_receipts(
             db, user_id, gid, now, "update_group", payload,
-            idempotency_key, fingerprint, min_capability=3,
+            idempotency_key, fingerprint, min_capability=4 if requires_cap4 else 3,
+        )
+        await db.commit()
+    finally:
+        await db.close()
+    await _push_with_timeout(devices)
+    return op
+
+
+async def set_group_schedule_dates_op(
+    user_id,
+    *,
+    group_id=None,
+    group_name=None,
+    dates=None,
+    operation="replace_range",
+    range_start=None,
+    range_end=None,
+    idempotency_key=None,
+):
+    await premium(user_id)
+    if operation not in ("replace_range", "merge", "remove", "replace_all"):
+        raise HTTPException(400, "operation must be 'replace_range', 'merge', 'remove', or 'replace_all'")
+    incoming = _normalize_iso_dates(dates or [], field_name="dates")
+    if operation in ("merge", "remove") and not incoming:
+        raise HTTPException(400, f"dates cannot be empty for operation='{operation}'")
+    if range_start is not None:
+        range_start = _normalize_iso_dates([range_start], field_name="range_start")[0]
+    if range_end is not None:
+        range_end = _normalize_iso_dates([range_end], field_name="range_end")[0]
+    if range_start and range_end and range_start > range_end:
+        raise HTTPException(400, "range_start must be on or before range_end")
+    if operation == "replace_range" and not incoming and not (range_start and range_end):
+        raise HTTPException(400, "replace_range requires dates or both range_start and range_end")
+
+    req_obj = ["set_group_schedule_dates", group_id, group_name, incoming, operation, range_start, range_end]
+    fingerprint = hashlib.sha256(json.dumps(req_obj, sort_keys=True).encode()).hexdigest()
+    db = await get_db()
+    devices = []
+    try:
+        await db.execute("BEGIN IMMEDIATE")
+        dup = await _check_idempotency(db, user_id, idempotency_key, fingerprint)
+        if dup:
+            return dup
+        folders_map = await _load_active_folders(db, user_id)
+        folder = _resolve_group_from_map(folders_map, group_id=group_id, group_name=group_name, required=True)
+        gid = folder["client_id"]
+        fdata = dict(folder["data"])
+        existing_dates = _normalize_iso_dates(fdata.get("autoActiveDates", []), field_name="auto_active_dates")
+
+        if operation == "replace_all":
+            next_dates = incoming
+        elif operation == "merge":
+            next_dates = sorted(set(existing_dates) | set(incoming))
+        elif operation == "remove":
+            next_dates = sorted(set(existing_dates) - set(incoming))
+        else:
+            # replace_range: preserve historical/other months outside [eff_start, eff_end]
+            if range_start and range_end:
+                eff_start, eff_end = range_start, range_end
+            else:
+                first_d = date.fromisoformat(incoming[0])
+                last_d = date.fromisoformat(incoming[-1])
+                eff_start = range_start or date(first_d.year, first_d.month, 1).isoformat()
+                last_day = calendar.monthrange(last_d.year, last_d.month)[1]
+                eff_end = range_end or date(last_d.year, last_d.month, last_day).isoformat()
+            if eff_start > eff_end:
+                raise HTTPException(400, "Computed replacement range is invalid (range_start > range_end)")
+            if any(d < eff_start or d > eff_end for d in incoming):
+                raise HTTPException(400, "All dates must fall within [range_start, range_end] for replace_range")
+            preserved = [d for d in existing_dates if d < eff_start or d > eff_end]
+            next_dates = sorted(set(preserved) | set(incoming))
+
+        fdata["autoScheduleMode"] = "dates"
+        fdata["autoActiveDates"] = next_dates
+        fdata["autoScheduleEnabled"] = bool(next_dates)
+        if not next_dates:
+            # Avoid leaving an emptied shift group always-on when all dates are cleared
+            fdata["isEnabled"] = False
+        validate_folder(fdata)
+
+        now = max(int(time.time() * 1000), folder["updated_at"] + 1)
+        await db.execute(
+            "UPDATE synced_folders SET data=?, updated_at=? WHERE user_id=? AND client_id=?",
+            (json.dumps(fdata, ensure_ascii=False), now, user_id, gid),
+        )
+        folders_map[gid] = {"client_id": gid, "data": fdata, "updated_at": now, "is_deleted": False}
+        bundle_folders = [{"client_id": gid, "data": fdata, "updated_at": now, "is_deleted": False}]
+        rows = await (await db.execute("SELECT client_id, data, updated_at FROM synced_alarms WHERE user_id=? AND is_deleted=0", (user_id,))).fetchall()
+        affected_alarms = [
+            {"client_id": r["client_id"], "data": json.loads(r["data"]), "updated_at": r["updated_at"], "is_deleted": False}
+            for r in rows
+            if json.loads(r["data"]).get("folderClientId") == gid
+        ]
+        expected_mode = _compute_bundle_expected_mode(folders_map, bundle_folders, [], affected_alarms)
+        payload = {
+            "kind": "bundle",
+            "group_id": gid,
+            "folders": bundle_folders,
+            "alarms": [],
+            "expected_mode": expected_mode,
+        }
+        op, devices = await _record_operation_and_receipts(
+            db, user_id, gid, now, "set_group_schedule_dates", payload,
+            idempotency_key, fingerprint, min_capability=4,
         )
         await db.commit()
     finally:
@@ -977,7 +1237,7 @@ class Device(BaseModel):
     name: str = Field(min_length=1,max_length=100)
     fcm_token: str = Field(default="",max_length=4096)
     timezone: str = Field(min_length=1,max_length=100)
-    capabilities: int = Field(default=2, ge=1, le=3)
+    capabilities: int = Field(default=2, ge=1, le=4)
     app_version: str = Field(default="",max_length=100)
     app_version_code: int = Field(default=0,ge=0)
 
@@ -990,6 +1250,24 @@ async def register_device(req: Device, authorization: str = Header(None)):
         old = await (await db.execute("SELECT user_id FROM ai_devices WHERE device_id=?",(req.device_id,))).fetchone()
         if old and old["user_id"] != uid:
             raise HTTPException(409,"Device belongs to another account; use a new registration ID")
+        if req.fcm_token:
+            stale_rows = await (await db.execute(
+                "SELECT device_id FROM ai_devices WHERE user_id=? AND fcm_token=? AND device_id!=? AND active=1",
+                (uid, req.fcm_token, req.device_id),
+            )).fetchall()
+            if stale_rows:
+                stale_ids = [r["device_id"] for r in stale_rows]
+                placeholders = ",".join("?" for _ in stale_ids)
+                await db.execute(
+                    f"UPDATE ai_devices SET active=0,fcm_token='' WHERE user_id=? AND device_id IN ({placeholders})",
+                    (uid, *stale_ids),
+                )
+                await db.execute(
+                    f"UPDATE ai_receipts SET status='failed',reason='Replaced by newer registration' "
+                    f"WHERE status='pending' AND device_id IN ({placeholders}) "
+                    f"AND operation_id IN (SELECT operation_id FROM ai_operations WHERE user_id=?)",
+                    (*stale_ids, uid),
+                )
         await db.execute("INSERT INTO ai_devices(device_id,user_id,name,fcm_token,timezone,capabilities,active,last_seen) VALUES (?,?,?,?,?,?,1,?) ON CONFLICT(device_id) DO UPDATE SET name=excluded.name,fcm_token=excluded.fcm_token,timezone=excluded.timezone,capabilities=excluded.capabilities,active=1,last_seen=excluded.last_seen",(req.device_id,uid,req.name,req.fcm_token,req.timezone,req.capabilities,int(time.time()*1000)))
         await db.commit()
         await db.execute('UPDATE ai_devices SET app_version=?,app_version_code=? WHERE device_id=? AND user_id=?', (req.app_version,req.app_version_code,req.device_id,uid))
@@ -1107,20 +1385,26 @@ async def receipt(device_id: str, req: Receipt, authorization: str = Header(None
         elif req.status not in {"failed", "superseded"}:
             if payload.get("kind") == "bundle":
                 expected_mode = payload.get("expected_mode", "sync")
-                if expected_mode == "schedule" and req.status in {"cancelled", "synced"}:
+                if expected_mode == "auto":
+                    pass  # auto-scheduled groups resolve per-phone based on local date/weekday
+                elif expected_mode == "schedule" and req.status in {"cancelled", "synced"}:
                     raise HTTPException(400, "Receipt does not match operation")
-                if expected_mode == "cancel" and req.status in {"scheduled", "fallback", "synced"}:
+                elif expected_mode == "cancel" and req.status in {"scheduled", "fallback", "synced"}:
                     raise HTTPException(400, "Receipt does not match operation")
-                if expected_mode == "sync" and req.status in {"scheduled", "fallback"}:
+                elif expected_mode == "sync" and req.status in {"scheduled", "fallback"}:
                     raise HTTPException(400, "Receipt does not match operation")
             else:
                 folders_map = await _load_all_folders(db, uid)
-                eff, _, _ = _alarm_effective_state(
+                eff, _, folder = _alarm_effective_state(
                     payload["data"], op["action"] == "delete", op["version"], folders_map
                 )
-                expected_cancel = not eff
-                if (expected_cancel and req.status in {"scheduled", "fallback"}) or (not expected_cancel and req.status in {"cancelled", "synced"}):
-                    raise HTTPException(400, "Receipt does not match operation")
+                auto_group = bool(folder and not folder["is_deleted"] and folder["data"].get("autoScheduleEnabled"))
+                if auto_group and op["action"] != "delete":
+                    pass  # auto-scheduled group resolves per-phone local date/weekday
+                else:
+                    expected_cancel = not eff
+                    if (expected_cancel and req.status in {"scheduled", "fallback"}) or (not expected_cancel and req.status in {"cancelled", "synced"}):
+                        raise HTTPException(400, "Receipt does not match operation")
         if req.status in {"scheduled", "fallback"} and (req.trigger_at is None or req.trigger_at <= 0):
             raise HTTPException(400, "Scheduled receipt requires trigger_at")
         await db.execute(
@@ -1138,8 +1422,21 @@ async def connections(authorization: str = Header(None)):
     await premium(uid)
     db = await get_db()
     try:
-        devices = await (await db.execute("SELECT device_id,name,timezone,last_seen FROM ai_devices WHERE user_id=? AND active=1",(uid,))).fetchall()
-        grants = await (await db.execute("SELECT DISTINCT t.client_id,c.client_name FROM oauth_tokens t JOIN oauth_clients c USING(client_id) WHERE t.user_id=? AND t.resource=? AND t.revoked=0 AND t.expires_at>?",(uid,RESOURCE,int(time.time()*1000)))).fetchall()
+        now_ms = int(time.time() * 1000)
+        devices = await (await db.execute(
+            "SELECT device_id,name,timezone,app_version,last_seen FROM ai_devices WHERE user_id=? AND active=1 ORDER BY last_seen DESC",
+            (uid,),
+        )).fetchall()
+        grants = await (await db.execute(
+            "SELECT DISTINCT c.client_id,c.client_name "
+            "FROM oauth_clients c "
+            "WHERE c.client_id IN ("
+            "  SELECT t.client_id FROM oauth_tokens t WHERE t.user_id=? AND t.resource=? AND t.revoked=0 AND t.expires_at>? "
+            "  UNION "
+            "  SELECT r.client_id FROM oauth_refresh_tokens r WHERE r.user_id=? AND r.resource=? AND r.revoked=0 AND r.expires_at>?"
+            ")",
+            (uid, RESOURCE, now_ms, uid, RESOURCE, now_ms),
+        )).fetchall()
         return {"mcp_url":RESOURCE,"devices":[dict(r) for r in devices],"connections":[dict(r) for r in grants]}
     finally:
         await db.close()
@@ -1198,12 +1495,13 @@ async def schedule_report(device_id: str, req: ScheduleReport, authorization: st
             if not alarm:
                 continue
             alarm_data = json.loads(alarm['data'])
-            effective_enabled, effective_version, _ = _alarm_effective_state(
+            effective_enabled, effective_version, folder = _alarm_effective_state(
                 alarm_data, bool(alarm['is_deleted']), alarm['updated_at'], folders_map
             )
             if effective_version != entry.version:
                 continue  # a later sync will report the current effective version
-            if (effective_enabled and entry.status == 'cancelled') or (not effective_enabled and entry.status in {'scheduled','fallback'}):
+            auto_group = bool(folder and folder['data'].get('autoScheduleEnabled'))
+            if not auto_group and ((effective_enabled and entry.status == 'cancelled') or (not effective_enabled and entry.status in {'scheduled','fallback'})):
                 raise HTTPException(400,'Schedule status contradicts current alarm')
             # Device clock changes must not prevent subsequent reports replacing old ones.
             await db.execute('INSERT INTO device_schedule_status VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(device_id,client_id) DO UPDATE SET version=excluded.version,status=excluded.status,trigger_at=excluded.trigger_at,timezone=excluded.timezone,reason=excluded.reason,reported_at=excluded.reported_at,received_at=excluded.received_at',
@@ -1235,6 +1533,10 @@ async def group_inventory(user_id):
                 'emoji': f['data'].get('emoji', '📁'),
                 'color': f['data'].get('color', '#1A73E8'),
                 'is_enabled': bool(f['data'].get('isEnabled', True)),
+                'auto_schedule_enabled': bool(f['data'].get('autoScheduleEnabled', False)),
+                'auto_schedule_mode': f['data'].get('autoScheduleMode', 'weekdays'),
+                'auto_active_days': f['data'].get('autoActiveDays', []),
+                'auto_active_dates': f['data'].get('autoActiveDates', []),
                 'version': f['updated_at'],
                 **counts[gid],
             }
@@ -1299,6 +1601,10 @@ async def alarm_inventory(user_id):
                 'emoji': f['data'].get('emoji', '📁'),
                 'color': f['data'].get('color', '#1A73E8'),
                 'is_enabled': bool(f['data'].get('isEnabled', True)),
+                'auto_schedule_enabled': bool(f['data'].get('autoScheduleEnabled', False)),
+                'auto_schedule_mode': f['data'].get('autoScheduleMode', 'weekdays'),
+                'auto_active_days': f['data'].get('autoActiveDays', []),
+                'auto_active_dates': f['data'].get('autoActiveDates', []),
                 'version': f['updated_at'],
                 **group_counts[gid],
             }

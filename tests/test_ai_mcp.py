@@ -101,7 +101,7 @@ async def exercise_mcp(env):
     assert {t['name'] for t in result.json()['result']['tools']}=={
         'list_alarms','list_groups','create_alarm','create_alarms','update_alarm',
         'cancel_alarms','delete_alarm','delete_alarms','setup_alarm_group',
-        'update_group','delete_group','get_delivery_status',
+        'update_group','set_group_schedule_dates','delete_group','get_delivery_status',
     }
     anonymous=await env.post('/mcp',json={})
     assert anonymous.status_code==401
@@ -258,3 +258,54 @@ async def test_public_client_registration_contract_and_missing_discovery(env):
     challenge = await env.post('/mcp', json={})
     assert challenge.status_code == 401
     assert 'resource_metadata=' in challenge.headers['www-authenticate']
+
+
+@pytest.mark.asyncio
+async def test_connections_keeps_refreshable_grants_and_dedupes_fcm_token(env):
+    import time
+    token, args = await grant(env)
+    cid = args['client_id']
+    now_ms = int(time.time() * 1000)
+
+    # Simulate access token expired while refresh token is still valid (like Gemini/Google)
+    db = await database.get_db()
+    try:
+        await db.execute(
+            "UPDATE oauth_tokens SET expires_at=? WHERE client_id=? AND resource=?",
+            (now_ms - 60_000, cid, ai.RESOURCE),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    resp = await env.get('/api/v1/ai/connections', headers=jwt_headers(1))
+    assert resp.status_code == 200, resp.text
+    client_ids = [c['client_id'] for c in resp.json()['connections']]
+    assert cid in client_ids
+
+    # Revoking removes it immediately
+    rev = await env.post('/api/v1/ai/connections/revoke', headers=jwt_headers(1), json={'client_id': cid})
+    assert rev.status_code == 200
+    resp2 = await env.get('/api/v1/ai/connections', headers=jwt_headers(1))
+    assert cid not in [c['client_id'] for c in resp2.json()['connections']]
+
+    # Registering a new device_id with the same non-empty fcm_token deactivates the old row
+    old_id = '1' * 32
+    new_id = '2' * 32
+    shared_fcm = 'fcm-token-same-physical-phone'
+    r1 = await env.post(
+        '/api/v1/devices/register',
+        headers=jwt_headers(1),
+        json={'device_id': old_id, 'name': 'Test Phone', 'fcm_token': shared_fcm, 'timezone': 'Asia/Taipei'},
+    )
+    assert r1.status_code == 200
+    r2 = await env.post(
+        '/api/v1/devices/register',
+        headers=jwt_headers(1),
+        json={'device_id': new_id, 'name': 'Test Phone', 'fcm_token': shared_fcm, 'timezone': 'Asia/Taipei', 'app_version': '1.2.0-beta.6'},
+    )
+    assert r2.status_code == 200
+    resp3 = await env.get('/api/v1/ai/connections', headers=jwt_headers(1))
+    active_ids = [d['device_id'] for d in resp3.json()['devices']]
+    assert active_ids == [new_id]
+    assert resp3.json()['devices'][0]['app_version'] == '1.2.0-beta.6'

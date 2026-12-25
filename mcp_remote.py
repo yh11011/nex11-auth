@@ -8,7 +8,7 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import Icon, ToolAnnotations
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
@@ -23,6 +23,7 @@ from ai_delivery import (
     group_inventory,
     identity,
     mutate,
+    set_group_schedule_dates_op,
     setup_alarm_group_op,
     status,
     update_group_op,
@@ -44,16 +45,22 @@ async def authorization_metadata():
             "revocation_endpoint":BASE+"/oauth/revoke","response_types_supported":["code"],
             "grant_types_supported":["authorization_code","refresh_token"],
             "token_endpoint_auth_methods_supported":["none","client_secret_post"],
-            "code_challenge_methods_supported":["S256"],"scopes_supported":["alarm:read","alarm:write","study:read","study:summary:write","study:notes:write","ai.read","ai.write"],
+            "code_challenge_methods_supported":["S256"],"scopes_supported":["alarm:read","alarm:write","study:read","study:summary:write","study:notes:write","ai.read","ai.write","photo:read","photo:write"],
             "authorization_response_iss_parameter_supported":True}
 
 mcp = FastMCP("NexAlarm", stateless_http=True, json_response=True,
+    icons=[
+        Icon(src="https://nex11.me/assets/brand/mcp/mcp-nexalarm.png", mimeType="image/png", sizes=["256x256"]),
+        Icon(src="https://nex11.me/assets/brand/mcp/mcp-nexalarm.svg", mimeType="image/svg+xml", sizes=["any"]),
+    ],
     instructions=(
-        "Premium alarm and alarm-group manager. "
-        "Times and dates use EACH phone's local timezone; call list_alarms first when you need the user's current local date/time or existing alarm/group IDs. "
+        "Premium alarm and alarm-group manager with calendar/shift date scheduling. "
+        "Times and dates use EACH phone's local timezone; call list_alarms or list_groups first when you need the user's current local date/time or existing alarm/group IDs. "
+        "WORK SHIFT / ROSTER RULE: When the user provides a work schedule / shift roster (e.g. an image listing early shift, night shift, off days across a month), DO NOT create dozens of standalone one-time alarms. Instead, create or reuse a group per shift type (via setup_alarm_group) and assign the shift dates using set_group_schedule_dates (default operation='replace_range' preserves previous months' shift history). "
+        "CALENDAR EVENT RULE: For standalone or multi-date calendar events (e.g. Google Calendar meetings, flights, appointments), use create_alarm or create_alarms (up to 31 per batch) with 'date' (single YYYY-MM-DD) or 'dates' (list of YYYY-MM-DD). Dated alarms default to keep_after_ringing=true so completed events remain in the Pro Calendar history. "
         "CRITICAL CANCELLATION RULE: When the user says 'cancel', 'turn off', 'disable', '取消', '關掉', '停用', or '不用響', you MUST use cancel_alarms (or update_group with is_enabled=false) to disable scheduling while keeping the alarm saved. "
         "NEVER call delete_alarm, delete_alarms, delete_group(delete_alarms=true), or setup_alarm_group(unlisted_action='delete') unless the user EXPLICITLY asks to delete ('刪除', '刪掉', 'delete', 'remove permanently'). "
-        "GROUP RULE: Use setup_alarm_group to create or configure a complete group (metadata, master switch, shared defaults, and all alarms) in one call. "
+        "GROUP RULE: Use setup_alarm_group to create or configure a complete group (metadata, master switch, auto-schedule weekdays/dates, shared defaults, and all alarms) in one call. "
         "Toggling a group's is_enabled acts as a master switch: disabling pauses all alarms in the group while preserving each alarm's individual on/off setting. "
         "Always reuse the same idempotency_key on retries. Never claim a phone is scheduled without complete=true; if complete=false, report per-device statuses and use get_delivery_status later. Do not request account passwords in chat."
     ),
@@ -73,7 +80,8 @@ class AlarmSpec(BaseModel):
     hour: int = Field(ge=0, le=23, description="Hour in 24-hour format (0-23)")
     minute: int = Field(ge=0, le=59, description="Minute (0-59)")
     title: str = Field(default="", max_length=100, description="Alarm label")
-    date: str | None = Field(default=None, description="Specific calendar date YYYY-MM-DD (mutually exclusive with repeat_days)")
+    date: str | None = Field(default=None, description="Single specific calendar date YYYY-MM-DD (mutually exclusive with repeat_days and dates)")
+    dates: list[str] | None = Field(default=None, description="Multiple specific calendar dates YYYY-MM-DD (mutually exclusive with repeat_days and date)")
     repeat_days: list[int] | None = Field(default=None, description="Weekdays 1..7 (Mon=1 .. Sun=7)")
     group_id: str | None = Field(default=None, description="Existing group_id to assign this alarm to")
     group_name: str | None = Field(default=None, description="Existing group name to assign this alarm to")
@@ -83,11 +91,12 @@ class AlarmSpec(BaseModel):
     snooze_enabled: bool = Field(default=True, description="Allow snoozing")
     snooze_delay: int = Field(default=10, ge=1, le=60, description="Snooze interval in minutes (1-60)")
     max_snooze_count: int = Field(default=3, ge=0, le=10, description="Maximum snoozes (0=unlimited, 1-10)")
-    keep_after_ringing: bool = Field(default=False, description="Keep one-time alarm disabled instead of deleting after dismiss")
+    keep_after_ringing: bool | None = Field(default=None, description="Keep alarm disabled instead of deleting after dismiss (defaults to true for dated alarms, false for undated one-time alarms)")
 
 
 class GroupAlarmDefaults(BaseModel):
     date: str | None = Field(default=None, description="Default YYYY-MM-DD date for alarms in this group")
+    dates: list[str] | None = Field(default=None, description="Default list of YYYY-MM-DD dates for alarms in this group")
     repeat_days: list[int] | None = Field(default=None, description="Default repeat weekdays 1..7 (Mon=1 .. Sun=7)")
     is_enabled: bool | None = Field(default=None, description="Default individual enabled flag for alarms in this group")
     vibrate_only: bool | None = Field(default=None, description="Default vibrate_only flag")
@@ -104,6 +113,7 @@ class GroupAlarmSpec(BaseModel):
     title: str | None = Field(default=None, max_length=100, description="Alarm label")
     client_id: str | None = Field(default=None, description="Optional existing alarm client_id to update in place")
     date: str | None = Field(default=None, description="Per-alarm override YYYY-MM-DD")
+    dates: list[str] | None = Field(default=None, description="Per-alarm override list of YYYY-MM-DD dates")
     repeat_days: list[int] | None = Field(default=None, description="Per-alarm override weekdays 1..7")
     is_enabled: bool | None = Field(default=None, description="Per-alarm individual enabled flag")
     vibrate_only: bool | None = Field(default=None, description="Per-alarm vibrate_only override")
@@ -144,6 +154,7 @@ async def create_alarm(
     idempotency_key: Annotated[str, Field(min_length=1, max_length=100)],
     title: str = "",
     date: str | None = None,
+    dates: list[str] | None = None,
     repeat_days: list[int] | None = None,
     group_id: str | None = None,
     group_name: str | None = None,
@@ -153,15 +164,14 @@ async def create_alarm(
     snooze_enabled: bool = True,
     snooze_delay: Annotated[int, Field(ge=1, le=60)] = 10,
     max_snooze_count: Annotated[int, Field(ge=0, le=10)] = 3,
-    keep_after_ringing: bool = False,
+    keep_after_ringing: bool | None = None,
 ) -> dict[str, Any]:
-    """Create a single alarm on all registered phones with optional group assignment and full snooze/volume settings. Wait up to 20s for receipts."""
+    """Create a single alarm (supporting single 'date' or multi-date 'dates') on all registered phones with optional group assignment and full snooze/volume settings. Wait up to 20s for receipts."""
     user_id = await uid("alarm:write")
     args: dict[str, Any] = {
         "hour": hour,
         "minute": minute,
         "title": title,
-        "date": date,
         "repeat_days": repeat_days or [],
         "is_enabled": is_enabled,
         "vibrate_only": vibrate_only,
@@ -169,8 +179,13 @@ async def create_alarm(
         "snooze_enabled": snooze_enabled,
         "snooze_delay": snooze_delay,
         "max_snooze_count": max_snooze_count,
-        "keep_after_ringing": keep_after_ringing,
     }
+    if dates is not None:
+        args["dates"] = dates
+    elif date is not None:
+        args["date"] = date
+    if keep_after_ringing is not None:
+        args["keep_after_ringing"] = keep_after_ringing
     if group_id is not None:
         args["group_id"] = group_id
     if group_name is not None:
@@ -181,10 +196,10 @@ async def create_alarm(
 
 @mcp.tool(**tool_options("alarm:write", write=True))
 async def create_alarms(
-    alarms: Annotated[list[AlarmSpec], Field(min_length=1, max_length=20)],
+    alarms: Annotated[list[AlarmSpec], Field(min_length=1, max_length=31)],
     idempotency_key: Annotated[str, Field(min_length=1, max_length=100)],
 ) -> dict[str, Any]:
-    """Batch-create 1 to 20 alarms in a single atomic operation and one receipt wait. Use this when setting multiple alarms at once."""
+    """Batch-create 1 to 31 alarms (supporting single 'date' or multi-date 'dates') in a single atomic operation and one receipt wait. Use this when setting multiple calendar-event alarms at once."""
     user_id = await uid("alarm:write")
     specs = []
     for item in alarms:
@@ -201,7 +216,7 @@ async def update_alarm(
     changes: dict[str, Any],
     idempotency_key: Annotated[str, Field(min_length=1, max_length=100)],
 ) -> dict[str, Any]:
-    """Partially update an alarm (title/hour/minute/date/repeat_days/is_enabled/vibrate_only/volume/snooze_enabled/snooze_delay/max_snooze_count/keep_after_ringing/group_id/group_name). Unspecified fields survive; use date:null to clear a date or group_id:null to ungroup."""
+    """Partially update an alarm (title/hour/minute/date/dates/repeat_days/is_enabled/vibrate_only/volume/snooze_enabled/snooze_delay/max_snooze_count/keep_after_ringing/group_id/group_name). Unspecified fields survive; use date:null or dates:null to clear dates, or group_id:null to ungroup."""
     user_id = await uid("alarm:write")
     op = await mutate(user_id, "update", changes, client_id, idempotency_key)
     return await wait_status(user_id, op)
@@ -257,10 +272,14 @@ async def setup_alarm_group(
     emoji: str | None = None,
     color: str | None = None,
     is_enabled: bool | None = None,
+    auto_schedule_enabled: bool | None = None,
+    auto_schedule_mode: Literal["weekdays", "dates"] | None = None,
+    auto_active_days: list[int] | None = None,
+    auto_active_dates: list[str] | None = None,
     defaults: GroupAlarmDefaults | None = None,
     unlisted_action: Literal["keep", "disable", "delete"] = "keep",
 ) -> dict[str, Any]:
-    """Create or update a complete alarm group in one atomic operation (group name, emoji, #RRGGBB color, master toggle is_enabled, shared defaults, and 0-30 alarms). Existing alarms in the group not listed here follow unlisted_action ('keep' default, 'disable' to turn off without deleting, or 'delete' ONLY if user explicitly asked to delete old alarms)."""
+    """Create or update a complete alarm group in one atomic operation (group name, emoji, #RRGGBB color, master toggle is_enabled, auto-schedule by weekdays or specific shift dates, shared defaults, and 0-30 alarms). Existing alarms in the group not listed here follow unlisted_action ('keep' default, 'disable' to turn off without deleting, or 'delete' ONLY if user explicitly asked to delete old alarms)."""
     user_id = await uid("alarm:write")
     defaults_dict = defaults.model_dump(exclude_none=True) if defaults is not None else None
     alarms_list = [item.model_dump(exclude_none=True) for item in (alarms or [])]
@@ -272,6 +291,10 @@ async def setup_alarm_group(
         emoji=emoji,
         color=color,
         is_enabled=is_enabled,
+        auto_schedule_enabled=auto_schedule_enabled,
+        auto_schedule_mode=auto_schedule_mode,
+        auto_active_days=auto_active_days,
+        auto_active_dates=auto_active_dates,
         defaults=defaults_dict,
         unlisted_action=unlisted_action,
         idempotency_key=idempotency_key,
@@ -288,8 +311,12 @@ async def update_group(
     emoji: str | None = None,
     color: str | None = None,
     is_enabled: bool | None = None,
+    auto_schedule_enabled: bool | None = None,
+    auto_schedule_mode: Literal["weekdays", "dates"] | None = None,
+    auto_active_days: list[int] | None = None,
+    auto_active_dates: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Update a group's master switch (is_enabled), name, emoji, or #RRGGBB color by group_id or group_name. Disabling pauses all alarms in the group while preserving each alarm's individual on/off state; re-enabling restores them."""
+    """Update a group's master switch (is_enabled), auto-schedule settings (weekdays or specific dates), name, emoji, or #RRGGBB color by group_id or group_name. Disabling pauses all alarms in the group while preserving each alarm's individual on/off state; re-enabling restores them."""
     user_id = await uid("alarm:write")
     changes: dict[str, Any] = {}
     if name is not None:
@@ -300,11 +327,44 @@ async def update_group(
         changes["color"] = color
     if is_enabled is not None:
         changes["is_enabled"] = is_enabled
+    if auto_schedule_enabled is not None:
+        changes["auto_schedule_enabled"] = auto_schedule_enabled
+    if auto_schedule_mode is not None:
+        changes["auto_schedule_mode"] = auto_schedule_mode
+    if auto_active_days is not None:
+        changes["auto_active_days"] = auto_active_days
+    if auto_active_dates is not None:
+        changes["auto_active_dates"] = auto_active_dates
     op = await update_group_op(
         user_id,
         group_id=group_id,
         group_name=group_name,
         changes=changes,
+        idempotency_key=idempotency_key,
+    )
+    return await wait_status(user_id, op)
+
+
+@mcp.tool(**tool_options("alarm:write", write=True, delete=False))
+async def set_group_schedule_dates(
+    dates: list[str],
+    idempotency_key: Annotated[str, Field(min_length=1, max_length=100)],
+    group_id: str | None = None,
+    group_name: str | None = None,
+    operation: Literal["replace_range", "merge", "remove", "replace_all"] = "replace_range",
+    range_start: str | None = None,
+    range_end: str | None = None,
+) -> dict[str, Any]:
+    """Assign specific active calendar dates (YYYY-MM-DD) to an alarm group for shift/roster scheduling. Defaults to operation='replace_range' (replaces dates within [range_start, range_end] or the month(s) spanned by 'dates' while preserving previous months' history). Supports 'merge', 'remove', and 'replace_all'."""
+    user_id = await uid("alarm:write")
+    op = await set_group_schedule_dates_op(
+        user_id,
+        group_id=group_id,
+        group_name=group_name,
+        dates=dates,
+        operation=operation,
+        range_start=range_start,
+        range_end=range_end,
         idempotency_key=idempotency_key,
     )
     return await wait_status(user_id, op)

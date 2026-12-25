@@ -1,6 +1,8 @@
+import hashlib
 import os
 import re
 import secrets
+import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -90,7 +92,9 @@ app.add_middleware(
 )
 
 # ─── Security middleware ──────────────────────────────────────────────────────
-_MAX_BODY = 10 * 1024  # 10 KB
+_MAX_BODY = 10 * 1024  # 10 KB for auth endpoints
+_MAX_SYNC_BODY = 128 * 1024  # 128 KB for /alarms/sync and /mcp (multi-date & shift schedules)
+_LARGE_BODY_PATHS = ("/alarms/sync", "/mcp")
 
 
 @app.middleware("http")
@@ -107,10 +111,11 @@ async def security_middleware(request: Request, call_next):
 
     # 2. Request body size guard (Content-Length header)
     cl = request.headers.get("content-length")
-    if cl and int(cl) > _MAX_BODY:
+    max_body = _MAX_SYNC_BODY if any(request.url.path.startswith(p) for p in _LARGE_BODY_PATHS) else _MAX_BODY
+    if cl and int(cl) > max_body:
         return JSONResponse(
             status_code=413,
-            content={"detail": "Request body too large (max 10 KB)"},
+            content={"detail": f"Request body too large (max {max_body // 1024} KB)"},
             headers={"X-Content-Type-Options": "nosniff"},
         )
 
@@ -187,6 +192,72 @@ async def root():
 async def ai_setup():
     html = (Path(__file__).parent / "static" / "ai-setup.html").read_text(encoding="utf-8")
     return HTMLResponse(content=html)
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard():
+    html = (Path(__file__).parent / "static" / "dashboard.html").read_text(encoding="utf-8")
+    return HTMLResponse(content=html)
+
+
+@app.get("/ai-connect", response_class=HTMLResponse)
+async def ai_connect():
+    html = (Path(__file__).parent / "static" / "ai-connect.html").read_text(encoding="utf-8")
+    return HTMLResponse(content=html)
+
+
+# ─── AI Connect Token（讓使用者從登入態一鍵生成 NexAlarm OAuth Token）────────
+
+_INTERNAL_CLIENT_ID = "nxai_internal_aiconnect"
+
+
+async def _ensure_internal_client():
+    """確保 oauth_clients 裡有一筆內部佔位記錄（INSERT OR IGNORE）"""
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT OR IGNORE INTO oauth_clients "
+            "(client_id, client_secret_hash, client_name, redirect_uris) "
+            "VALUES (?, ?, ?, ?)",
+            (_INTERNAL_CLIENT_ID, "", "NexAlarm AI Connect（內部）", "[]"),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+@app.post("/ai-connect/token")
+async def ai_connect_issue_token(authorization: str = Header(None)):
+    """
+    使用者用自己的 JWT 呼叫此端點，取得一把 NexAlarm OAuth Access Token（nxai_…）。
+    Token 可直接貼到 Claude Desktop / ChatGPT Actions 等工具，用來呼叫 /api/v1/alarms。
+    """
+    user_id = _require_auth(authorization)
+    await _ensure_internal_client()
+
+    raw = "nxai_" + secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw.encode()).hexdigest()
+    now_ms = int(time.time() * 1000)
+    expires_at = now_ms + 90 * 24 * 60 * 60 * 1000  # 90 天
+
+    db = await get_db()
+    try:
+        await db.execute(
+            "INSERT INTO oauth_tokens "
+            "(token_hash, client_id, user_id, scope, expires_at, revoked) "
+            "VALUES (?, ?, ?, ?, ?, 0)",
+            (token_hash, _INTERNAL_CLIENT_ID, user_id, "alarm:read alarm:write", expires_at),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+    return {
+        "access_token": raw,
+        "token_type": "Bearer",
+        "expires_at": expires_at,
+        "scope": "alarm:read alarm:write",
+    }
 
 
 @app.get("/health")
@@ -434,11 +505,17 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
         if req.capabilities >= 3 and req.folders:
             for folder in req.folders:
                 async with db.execute(
-                    "SELECT updated_at FROM synced_folders WHERE user_id = ? AND client_id = ?",
+                    "SELECT updated_at, data FROM synced_folders WHERE user_id = ? AND client_id = ?",
                     (user_id, folder.client_id)
                 ) as cur:
                     existing_folder = await cur.fetchone()
-                folder_json = json.dumps(folder.data, ensure_ascii=False)
+                folder_data = dict(folder.data)
+                if existing_folder is not None and req.capabilities < 4 and not folder.is_deleted:
+                    existing_fdata = json.loads(existing_folder["data"])
+                    for protected_key in ("autoScheduleEnabled", "autoScheduleMode", "autoActiveDays", "autoActiveDates"):
+                        if protected_key in existing_fdata and protected_key not in folder_data:
+                            folder_data[protected_key] = existing_fdata[protected_key]
+                folder_json = json.dumps(folder_data, ensure_ascii=False)
                 if existing_folder is None:
                     await db.execute(
                         "INSERT INTO synced_folders (user_id, client_id, data, updated_at, is_deleted) VALUES (?,?,?,?,?)",
@@ -459,10 +536,21 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
                 existing = await cur.fetchone()
 
             item_data = dict(item.data)
-            if existing is not None and req.capabilities < 3 and not item.is_deleted:
+            if existing is not None and not item.is_deleted:
                 existing_data = json.loads(existing["data"])
-                if existing_data.get("folderClientId") and "folderClientId" not in item_data:
-                    item_data["folderClientId"] = existing_data["folderClientId"]
+                if req.capabilities < 3:
+                    if existing_data.get("folderClientId") and "folderClientId" not in item_data:
+                        item_data["folderClientId"] = existing_data["folderClientId"]
+                if req.capabilities < 4:
+                    existing_dates = existing_data.get("scheduledDates") or []
+                    if existing_dates and "scheduledDates" not in item_data:
+                        # Only preserve multi-date array if legacy client kept the schedule as dated
+                        # (did not switch to repeatDays and did not clear/alter scheduledDate away from existing_dates).
+                        legacy_single = item_data.get("scheduledDate")
+                        if not item_data.get("repeatDays") and legacy_single in existing_dates:
+                            item_data["scheduledDates"] = existing_dates
+                        else:
+                            item_data["scheduledDates"] = [legacy_single] if legacy_single else []
 
             data_json = json.dumps(item_data, ensure_ascii=False)
 
@@ -472,7 +560,7 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
                     "INSERT INTO synced_alarms (user_id, client_id, data, updated_at, is_deleted) VALUES (?,?,?,?,?)",
                     (user_id, item.client_id, data_json, item.updated_at, int(item.is_deleted))
                 )
-            elif req.capabilities < 2 and json.loads(existing["data"]).get("scheduledDate"):
+            elif req.capabilities < 2 and (json.loads(existing["data"]).get("scheduledDate") or json.loads(existing["data"]).get("scheduledDates")):
                 continue  # old apps cannot edit dated alarms without losing their date
             elif item.updated_at > existing["updated_at"]:
                 # 客戶端比較新 → 覆蓋伺服器
@@ -491,7 +579,7 @@ async def sync_alarms(req: AlarmSyncRequest, authorization: str = Header(None)):
         ) as cur:
             rows = await cur.fetchall()
 
-        return {"alarms": [
+        response = {"alarms": [
             {
                 "client_id": r["client_id"],
                 "data": json.loads(r["data"]),
@@ -749,7 +837,6 @@ async def google_callback(code: str = Query(...), state: str = Query(default="")
 # ─────────────────────────────────────────────
 
 import uuid
-import time as _time
 
 
 class AlarmCreateRequest(BaseModel):
@@ -819,7 +906,7 @@ async def api_create_alarm(req: AlarmCreateRequest, authorization: str = Header(
     import json
     user_id = _require_auth(authorization)
     client_id = str(uuid.uuid4())
-    now = int(_time.time() * 1000)
+    now = int(time.time() * 1000)
     data = {
         "title": req.title,
         "hour": req.hour,
@@ -869,7 +956,7 @@ async def api_update_alarm(client_id: str, req: AlarmUpdateRequest, authorizatio
         if req.snooze_enabled is not None: data["snoozeEnabled"] = req.snooze_enabled
         if req.volume      is not None: data["alarmVolume"]  = req.volume
 
-        now = int(_time.time() * 1000)
+        now = int(time.time() * 1000)
         data["updatedAt"] = now
         await db.execute(
             "UPDATE synced_alarms SET data=?, updated_at=? WHERE user_id=? AND client_id=?",
@@ -893,7 +980,7 @@ async def api_delete_alarm(client_id: str, authorization: str = Header(None)):
         ) as cur:
             if not await cur.fetchone():
                 raise HTTPException(404, "Alarm not found")
-        now = int(_time.time() * 1000)
+        now = int(time.time() * 1000)
         await db.execute(
             "UPDATE synced_alarms SET is_deleted=1, updated_at=? WHERE user_id=? AND client_id=?",
             (now, user_id, client_id)
@@ -920,7 +1007,7 @@ async def api_toggle_alarm(client_id: str, authorization: str = Header(None)):
             raise HTTPException(404, "Alarm not found")
         data = json.loads(row["data"])
         data["isEnabled"] = not data.get("isEnabled", True)
-        now = int(_time.time() * 1000)
+        now = int(time.time() * 1000)
         data["updatedAt"] = now
         await db.execute(
             "UPDATE synced_alarms SET data=?, updated_at=? WHERE user_id=? AND client_id=?",
@@ -1403,7 +1490,7 @@ async def chat_with_ai(req: ChatRequest, authorization: str = Header(None)):
     if tool_name == "create_alarm":
         # 新增鬧鐘
         client_id = str(uuid.uuid4())
-        now = int(_time.time() * 1000)
+        now = int(time.time() * 1000)
         data = {
             "title": tool_params.get("title", "鬧鐘"),
             "hour": tool_params.get("hour", 7),
@@ -1472,7 +1559,7 @@ async def chat_with_ai(req: ChatRequest, authorization: str = Header(None)):
                 if not client_id:
                     raise HTTPException(404, "找不到該時間的鬧鐘")
 
-            now = int(_time.time() * 1000)
+            now = int(time.time() * 1000)
             await db.execute(
                 "UPDATE synced_alarms SET is_deleted=1, updated_at=? WHERE user_id=? AND client_id=?",
                 (now, user_id, client_id)

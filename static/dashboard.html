@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>NexAlarm · 我的鬧鐘</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #0d0f14;
+      --card: #161a23;
+      --card2: #1c2130;
+      --border: #252b38;
+      --input-bg: #1c2130;
+      --blue: #4f8ef7;
+      --blue-hover: #3a7af4;
+      --text: #e8ecf4;
+      --text-sub: #8892a4;
+      --text-dim: #4a5468;
+      --danger: #f25f5c;
+      --success: #43d98c;
+      --radius: 14px;
+    }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      color: var(--text);
+    }
+
+    /* ─── top bar ─── */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 24px;
+      background: var(--card);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }
+    .topbar-logo {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 18px;
+      font-weight: 700;
+    }
+    .topbar-logo span { font-size: 22px; }
+    .topbar-right { display: flex; align-items: center; gap: 12px; }
+    .username-badge {
+      font-size: 14px;
+      color: var(--text-sub);
+    }
+    .btn-outline {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-sub);
+      border-radius: 8px;
+      padding: 6px 14px;
+      font-size: 13px;
+      cursor: pointer;
+      transition: .15s;
+    }
+    .btn-outline:hover { border-color: var(--blue); color: var(--blue); }
+
+    /* ─── main layout ─── */
+    .main {
+      max-width: 900px;
+      margin: 32px auto;
+      padding: 0 20px;
+      display: grid;
+      grid-template-columns: 1fr 320px;
+      gap: 24px;
+      align-items: start;
+    }
+    @media (max-width: 700px) {
+      .main { grid-template-columns: 1fr; }
+    }
+
+    /* ─── section card ─── */
+    .section-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 18px;
+    }
+    .section-title {
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .btn-primary {
+      background: var(--blue);
+      color: #fff;
+      border: none;
+      border-radius: 9px;
+      padding: 8px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: .15s;
+    }
+    .btn-primary:hover { background: var(--blue-hover); }
+    .btn-danger {
+      background: transparent;
+      color: var(--danger);
+      border: 1px solid var(--danger);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: .15s;
+    }
+    .btn-danger:hover { background: rgba(242,95,92,.12); }
+
+    /* ─── alarm list ─── */
+    .alarm-list { display: flex; flex-direction: column; gap: 10px; }
+    .alarm-empty {
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 14px;
+      padding: 40px 0;
+    }
+
+    .alarm-card {
+      background: var(--card2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      transition: border-color .15s;
+    }
+    .alarm-card:hover { border-color: #353d50; }
+    .alarm-card.disabled { opacity: .5; }
+
+    .alarm-time {
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -1px;
+      min-width: 80px;
+      font-variant-numeric: tabular-nums;
+    }
+    .alarm-info { flex: 1; min-width: 0; }
+    .alarm-title {
+      font-size: 14px;
+      font-weight: 600;
+      margin-bottom: 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .alarm-repeat {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .day-chip {
+      background: rgba(79,142,247,.15);
+      color: var(--blue);
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .day-chip.inactive {
+      background: transparent;
+      color: var(--text-dim);
+    }
+    .alarm-actions { display: flex; align-items: center; gap: 8px; }
+
+    /* toggle */
+    .toggle {
+      position: relative;
+      width: 40px;
+      height: 22px;
+      cursor: pointer;
+    }
+    .toggle input { display: none; }
+    .toggle-track {
+      position: absolute;
+      inset: 0;
+      background: var(--border);
+      border-radius: 11px;
+      transition: background .2s;
+    }
+    .toggle input:checked + .toggle-track { background: var(--blue); }
+    .toggle-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 16px;
+      height: 16px;
+      background: #fff;
+      border-radius: 50%;
+      transition: left .2s;
+    }
+    .toggle input:checked ~ .toggle-thumb { left: 21px; }
+
+    .icon-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      cursor: pointer;
+      padding: 4px;
+      border-radius: 6px;
+      font-size: 16px;
+      transition: .15s;
+    }
+    .icon-btn:hover { color: var(--text); background: rgba(255,255,255,.05); }
+
+    /* ─── AI connect card ─── */
+    .ai-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+    }
+    .ai-icon { font-size: 28px; margin-bottom: 10px; }
+    .ai-title { font-size: 15px; font-weight: 700; margin-bottom: 8px; }
+    .ai-desc { font-size: 13px; color: var(--text-sub); line-height: 1.6; margin-bottom: 16px; }
+    .ai-examples {
+      background: var(--card2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      font-size: 12px;
+      color: var(--text-sub);
+      line-height: 1.8;
+    }
+    .ai-examples em { color: var(--blue); font-style: normal; }
+    .btn-connect {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      background: var(--blue);
+      color: #fff;
+      border: none;
+      border-radius: 12px;
+      padding: 13px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+      text-decoration: none;
+      transition: .15s;
+    }
+    .btn-connect:hover { background: var(--blue-hover); }
+
+    /* ─── modal overlay ─── */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.6);
+      z-index: 100;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-overlay.open { display: flex; }
+    .modal {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px;
+      width: 100%;
+      max-width: 420px;
+      position: relative;
+    }
+    .modal-title { font-size: 17px; font-weight: 700; margin-bottom: 20px; }
+    .modal-close {
+      position: absolute;
+      top: 16px; right: 16px;
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      font-size: 20px;
+      cursor: pointer;
+      line-height: 1;
+    }
+    .modal-close:hover { color: var(--text); }
+
+    /* ─── form ─── */
+    .form-group { margin-bottom: 14px; }
+    .form-label { font-size: 12px; color: var(--text-sub); margin-bottom: 6px; display: block; }
+    .form-input {
+      width: 100%;
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 14px;
+      color: var(--text);
+      outline: none;
+      transition: border-color .15s;
+    }
+    .form-input:focus { border-color: var(--blue); }
+    .time-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+    /* repeat days picker */
+    .day-picker { display: flex; gap: 6px; flex-wrap: wrap; }
+    .day-btn {
+      background: var(--input-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-sub);
+      cursor: pointer;
+      transition: .15s;
+    }
+    .day-btn.selected {
+      background: rgba(79,142,247,.15);
+      border-color: var(--blue);
+      color: var(--blue);
+    }
+
+    .modal-actions { display: flex; gap: 10px; margin-top: 20px; }
+    .modal-actions .btn-primary { flex: 1; padding: 10px; font-size: 14px; }
+    .modal-actions .btn-outline { flex: 0; }
+
+    /* toast */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: #1e2536;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 20px;
+      font-size: 13px;
+      color: var(--text);
+      opacity: 0;
+      transition: opacity .2s, transform .2s;
+      pointer-events: none;
+      z-index: 200;
+      white-space: nowrap;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .toast.error { border-color: var(--danger); color: var(--danger); }
+  </style>
+</head>
+<body>
+
+<!-- top bar -->
+<nav class="topbar">
+  <div class="topbar-logo">
+    <img src="/static/nex11-app-icon-128.png" alt="NEX11" width="28" height="28" style="border-radius:7px;display:block;flex-shrink:0" /> NexAlarm
+  </div>
+  <div class="topbar-right">
+    <span class="username-badge" id="username-badge">載入中…</span>
+    <button class="btn-outline" onclick="logout()">登出</button>
+  </div>
+</nav>
+
+<!-- main content -->
+<div class="main">
+
+  <!-- alarm list column -->
+  <div class="section-card">
+    <div class="section-header">
+      <span class="section-title">我的鬧鐘</span>
+      <button class="btn-primary" onclick="openAddModal()">＋ 新增鬧鐘</button>
+    </div>
+    <div class="alarm-list" id="alarm-list">
+      <div class="alarm-empty">載入中…</div>
+    </div>
+  </div>
+
+  <!-- AI connect column -->
+  <div class="ai-card">
+    <div class="ai-icon">🤖</div>
+    <div class="ai-title">連接 AI 助手</div>
+    <div class="ai-desc">
+      讓你習慣的 AI（ChatGPT、Claude、Gemini…）直接幫你管理鬧鐘，用自然語言下指令就能完成設定。
+    </div>
+    <div class="ai-examples">
+      <em>「明天早上七點叫我起床」</em><br>
+      <em>「每週一三五的八點半都要設鬧鐘」</em><br>
+      <em>「把所有鬧鐘都列出來」</em>
+    </div>
+    <a class="btn-connect" href="/ai-connect">
+      🔗 連接我的 AI 助手
+    </a>
+  </div>
+
+</div>
+
+<!-- add / edit alarm modal -->
+<div class="modal-overlay" id="modal-overlay">
+  <div class="modal">
+    <div class="modal-title" id="modal-title">新增鬧鐘</div>
+    <button class="modal-close" onclick="closeModal()">✕</button>
+
+    <div class="form-group">
+      <label class="form-label">鬧鐘標題</label>
+      <input class="form-input" id="f-title" placeholder="早安、起床、開會…" maxlength="100" />
+    </div>
+
+    <div class="form-group time-row">
+      <div>
+        <label class="form-label">小時（0–23）</label>
+        <input class="form-input" id="f-hour" type="number" min="0" max="23" placeholder="7" />
+      </div>
+      <div>
+        <label class="form-label">分鐘（0–59）</label>
+        <input class="form-input" id="f-minute" type="number" min="0" max="59" placeholder="30" />
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label class="form-label">重複（不選 = 單次鬧鐘）</label>
+      <div class="day-picker" id="day-picker">
+        <button class="day-btn" data-day="1">一</button>
+        <button class="day-btn" data-day="2">二</button>
+        <button class="day-btn" data-day="3">三</button>
+        <button class="day-btn" data-day="4">四</button>
+        <button class="day-btn" data-day="5">五</button>
+        <button class="day-btn" data-day="6">六</button>
+        <button class="day-btn" data-day="7">日</button>
+      </div>
+    </div>
+
+    <div class="modal-actions">
+      <button class="btn-primary" onclick="saveAlarm()">儲存</button>
+      <button class="btn-outline" onclick="closeModal()">取消</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const API = location.pathname === '/auth' || location.pathname.startsWith('/auth/') ? '/auth' : '';
+let TOKEN = '';
+let alarms = [];
+let editingClientId = null;
+const DAYS = ['一','二','三','四','五','六','日'];
+
+// ─── Auth ────────────────────────────────────────────────────────────────────
+
+async function init() {
+  TOKEN = localStorage.getItem('nex11_token') || '';
+  if (!TOKEN) { redirect(); return; }
+
+  try {
+    const res = await api('GET', '/me');
+    if (res.status === 401) { redirect(); return; }
+    const data = await res.json();
+    const name = data.display_name || data.username || data.email || '使用者';
+    document.getElementById('username-badge').textContent = name;
+  } catch { redirect(); return; }
+
+  loadAlarms();
+}
+
+function redirect() {
+  localStorage.removeItem('nex11_token');
+  window.location = API + '/?next=' + encodeURIComponent(API + '/dashboard');
+}
+
+function logout() {
+  localStorage.removeItem('nex11_token');
+  window.location = API + '/';
+}
+
+// ─── API helper ──────────────────────────────────────────────────────────────
+
+async function api(method, path, body) {
+  const opts = {
+    method,
+    headers: { 'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json' },
+  };
+  if (body) opts.body = JSON.stringify(body);
+  return fetch(API + path, opts);
+}
+
+// ─── Alarm list ──────────────────────────────────────────────────────────────
+
+async function loadAlarms() {
+  try {
+    const res = await api('GET', '/api/v1/alarms');
+    if (res.status === 401) { redirect(); return; }
+    const data = await res.json();
+    alarms = data.alarms || [];
+    renderAlarms();
+  } catch {
+    showToast('無法載入鬧鐘，請檢查網路', true);
+  }
+}
+
+function renderAlarms() {
+  const list = document.getElementById('alarm-list');
+  if (!alarms.length) {
+    list.innerHTML = '<div class="alarm-empty">還沒有鬧鐘，點「新增鬧鐘」開始吧 🔔</div>';
+    return;
+  }
+
+  // sort by time
+  const sorted = [...alarms].sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+
+  list.innerHTML = sorted.map(alarm => {
+    const hh = String(alarm.hour).padStart(2, '0');
+    const mm = String(alarm.minute).padStart(2, '0');
+    const rpt = alarm.repeat_days && alarm.repeat_days.length
+      ? DAYS.map((d, i) => `<span class="day-chip ${alarm.repeat_days.includes(i+1) ? '' : 'inactive'}">${d}</span>`).join('')
+      : '<span style="font-size:11px;color:var(--text-dim)">單次</span>';
+
+    return `
+    <div class="alarm-card ${alarm.is_enabled ? '' : 'disabled'}" id="alarm-${alarm.client_id}">
+      <div class="alarm-time">${hh}:${mm}</div>
+      <div class="alarm-info">
+        <div class="alarm-title">${escHtml(alarm.title || '（無標題）')}</div>
+        <div class="alarm-repeat">${rpt}</div>
+      </div>
+      <div class="alarm-actions">
+        <label class="toggle" title="${alarm.is_enabled ? '點擊停用' : '點擊啟用'}">
+          <input type="checkbox" ${alarm.is_enabled ? 'checked' : ''}
+            onchange="toggleAlarm('${alarm.client_id}', this.checked)" />
+          <div class="toggle-track"></div>
+          <div class="toggle-thumb"></div>
+        </label>
+        <button class="icon-btn" title="編輯" onclick="openEditModal('${alarm.client_id}')">✏️</button>
+        <button class="icon-btn btn-danger" title="刪除" onclick="deleteAlarm('${alarm.client_id}')">🗑</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function escHtml(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ─── Toggle ──────────────────────────────────────────────────────────────────
+
+async function toggleAlarm(clientId, enabled) {
+  try {
+    const res = await api('PATCH', `/api/v1/alarms/${clientId}`, { is_enabled: enabled });
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    const idx = alarms.findIndex(a => a.client_id === clientId);
+    if (idx !== -1) alarms[idx] = data.alarm;
+    renderAlarms();
+  } catch {
+    showToast('更新失敗，請重試', true);
+    loadAlarms(); // revert UI
+  }
+}
+
+// ─── Delete ──────────────────────────────────────────────────────────────────
+
+async function deleteAlarm(clientId) {
+  if (!confirm('確定要刪除這個鬧鐘嗎？')) return;
+  try {
+    const res = await api('DELETE', `/api/v1/alarms/${clientId}`);
+    if (!res.ok) throw new Error();
+    showToast('已刪除');
+    await loadAlarms();
+  } catch {
+    showToast('刪除失敗，請重試', true);
+  }
+}
+
+// ─── Modal ───────────────────────────────────────────────────────────────────
+
+function openAddModal() {
+  editingClientId = null;
+  document.getElementById('modal-title').textContent = '新增鬧鐘';
+  document.getElementById('f-title').value = '';
+  document.getElementById('f-hour').value = '7';
+  document.getElementById('f-minute').value = '0';
+  clearDays();
+  document.getElementById('modal-overlay').classList.add('open');
+}
+
+function openEditModal(clientId) {
+  const alarm = alarms.find(a => a.client_id === clientId);
+  if (!alarm) return;
+  editingClientId = clientId;
+  document.getElementById('modal-title').textContent = '編輯鬧鐘';
+  document.getElementById('f-title').value = alarm.title || '';
+  document.getElementById('f-hour').value = alarm.hour;
+  document.getElementById('f-minute').value = alarm.minute;
+  clearDays();
+  (alarm.repeat_days || []).forEach(d => {
+    document.querySelector(`[data-day="${d}"]`)?.classList.add('selected');
+  });
+  document.getElementById('modal-overlay').classList.add('open');
+}
+
+function closeModal() {
+  document.getElementById('modal-overlay').classList.remove('open');
+}
+
+function clearDays() {
+  document.querySelectorAll('.day-btn').forEach(b => b.classList.remove('selected'));
+}
+
+document.querySelectorAll('.day-btn').forEach(btn => {
+  btn.addEventListener('click', () => btn.classList.toggle('selected'));
+});
+
+async function saveAlarm() {
+  const title = document.getElementById('f-title').value.trim();
+  const hour  = parseInt(document.getElementById('f-hour').value);
+  const minute = parseInt(document.getElementById('f-minute').value);
+  const repeatDays = [...document.querySelectorAll('.day-btn.selected')].map(b => parseInt(b.dataset.day));
+
+  if (!title) { showToast('請輸入鬧鐘標題', true); return; }
+  if (isNaN(hour) || hour < 0 || hour > 23) { showToast('小時必須在 0–23 之間', true); return; }
+  if (isNaN(minute) || minute < 0 || minute > 59) { showToast('分鐘必須在 0–59 之間', true); return; }
+
+  const body = { title, hour, minute, repeat_days: repeatDays };
+
+  try {
+    let res;
+    if (editingClientId) {
+      res = await api('PATCH', `/api/v1/alarms/${editingClientId}`, body);
+    } else {
+      res = await api('POST', '/api/v1/alarms', body);
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || '儲存失敗', true);
+      return;
+    }
+    showToast(editingClientId ? '已更新' : '已新增');
+    closeModal();
+    await loadAlarms();
+  } catch {
+    showToast('儲存失敗，請重試', true);
+  }
+}
+
+// ─── Toast ───────────────────────────────────────────────────────────────────
+
+function showToast(msg, isError = false) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast show' + (isError ? ' error' : '');
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.className = 'toast', 3000);
+}
+
+// ─── Close modal on overlay click ────────────────────────────────────────────
+
+document.getElementById('modal-overlay').addEventListener('click', e => {
+  if (e.target === e.currentTarget) closeModal();
+});
+
+// ─── start ───────────────────────────────────────────────────────────────────
+
+init();
+</script>
+</body>
+</html>

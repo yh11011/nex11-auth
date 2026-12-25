@@ -27,11 +27,21 @@ from ai_delivery import BASE, RESOURCE, premium
 router = APIRouter(prefix="/oauth", tags=["OAuth 2.0"])
 
 STUDY_RESOURCE = "https://nex11.me/study/mcp"
+STUDY_SUBDOMAIN_RESOURCE = "https://study.nex11.me/mcp"
+STUDY_RESOURCES = {STUDY_RESOURCE, STUDY_SUBDOMAIN_RESOURCE}
+NOTE_RESOURCE = "https://nex11.me/note/mcp"
+NOTE_SUBDOMAIN_RESOURCE = "https://note.nex11.me/mcp"
+NOTE_RESOURCES = {NOTE_RESOURCE, NOTE_SUBDOMAIN_RESOURCE}
 AI_RESOURCE = "https://nex11.me/ai/mcp"
+PHOTO_RESOURCE = "https://photo-mcp.nex11.me/mcp"
 AI_OWNER_ID = int(os.environ.get("AI_MANAGER_OWNER_SUB", "1"))
 RESOURCE_SCOPES = {RESOURCE: {"alarm:read", "alarm:write"},
                    STUDY_RESOURCE: {"study:read", "study:summary:write", "study:notes:write"},
-                   AI_RESOURCE: {"ai.read", "ai.write"}}
+                   STUDY_SUBDOMAIN_RESOURCE: {"study:read", "study:summary:write"},
+                   NOTE_RESOURCE: {"study:read", "study:notes:write"},
+                   NOTE_SUBDOMAIN_RESOURCE: {"study:read", "study:notes:write"},
+                   AI_RESOURCE: {"ai.read", "ai.write"},
+                   PHOTO_RESOURCE: {"photo:read", "photo:write"}}
 VALID_SCOPES = set().union(*RESOURCE_SCOPES.values())
 
 
@@ -206,6 +216,12 @@ async def oauth_authorize_page(
             scope = "ai.read ai.write"
         elif resource == STUDY_RESOURCE:
             scope = "study:read study:summary:write study:notes:write"
+        elif resource == STUDY_SUBDOMAIN_RESOURCE:
+            scope = "study:read study:summary:write"
+        elif resource in NOTE_RESOURCES:
+            scope = "study:read study:notes:write"
+        elif resource == PHOTO_RESOURCE:
+            scope = "photo:read photo:write"
         else:
             scope = "alarm:read alarm:write"
 
@@ -216,8 +232,16 @@ async def oauth_authorize_page(
 
     validate_authorization(scope, code_challenge, code_challenge_method, resource)
     page = (Path(__file__).parent / "static" / "oauth-authorize.html").read_text(encoding="utf-8")
-    service_name = "AI Manager" if resource == AI_RESOURCE else ("Study" if resource == STUDY_RESOURCE else "NexAlarm")
-    data_label = "AI 派工與計畫控制" if resource == AI_RESOURCE else ("學習資料" if resource == STUDY_RESOURCE else "鬧鐘")
+    if resource == AI_RESOURCE:
+        service_name, data_label = "AI Manager", "AI 派工與計畫控制"
+    elif resource in STUDY_RESOURCES:
+        service_name, data_label = "Study", "學習資料"
+    elif resource in NOTE_RESOURCES:
+        service_name, data_label = "Note", "Obsidian 筆記與知識庫"
+    elif resource == PHOTO_RESOURCE:
+        service_name, data_label = "Photo Edit", "待修照片與修圖工作階段"
+    else:
+        service_name, data_label = "NexAlarm", "鬧鐘"
     # Server-side substitution so values are always correct even if JS params differ
     page = (page
         .replace("__SERVICE__", service_name)
@@ -418,10 +442,31 @@ async def introspect_study(body: StudyIntrospection, request: Request, authoriza
         raise HTTPException(401, "Service authentication required")
     db = await get_db()
     try:
-        row = await (await db.execute("SELECT t.user_id,t.scope,t.expires_at FROM oauth_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=? AND t.resource=? AND t.revoked=0 AND t.expires_at>?",
-            (_sha256_hex(body.token),STUDY_RESOURCE,int(time.time()*1000)))).fetchone()
+        row = await (await db.execute(
+            "SELECT t.user_id,t.scope,t.resource,t.expires_at FROM oauth_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.token_hash=? AND t.resource IN (?,?,?,?) AND t.revoked=0 AND t.expires_at>?",
+            (
+                _sha256_hex(body.token),
+                STUDY_RESOURCE,
+                STUDY_SUBDOMAIN_RESOURCE,
+                NOTE_RESOURCE,
+                NOTE_SUBDOMAIN_RESOURCE,
+                int(time.time() * 1000),
+            ),
+        )).fetchone()
         from fastapi.responses import JSONResponse
-        return JSONResponse({"active":False} if not row else {"active":True,"sub":str(row["user_id"]),"scope":row["scope"],"resource":STUDY_RESOURCE,"exp":row["expires_at"]//1000}, headers={"Cache-Control":"no-store"})
+        return JSONResponse(
+            {"active": False}
+            if not row
+            else {
+                "active": True,
+                "sub": str(row["user_id"]),
+                "scope": row["scope"],
+                "resource": row["resource"],
+                "exp": row["expires_at"] // 1000,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
     finally:
         await db.close()
 
@@ -456,6 +501,45 @@ async def introspect_ai(body: StudyIntrospection, request: Request, authorizatio
                 "client_id": row["client_id"],
                 "scope": row["scope"],
                 "resource": AI_RESOURCE,
+                "exp": row["expires_at"] // 1000,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    finally:
+        await db.close()
+
+
+@router.post("/introspect-photo", include_in_schema=False)
+async def introspect_photo(body: StudyIntrospection, request: Request, authorization: str = Header(default="")):
+    """Only the loopback photo-edit-mcp service can introspect Photo-bound tokens."""
+    from jose import jwt, JWTError
+    try:
+        if request.client.host not in {"127.0.0.1", "::1"} or not authorization.startswith("Bearer "):
+            raise ValueError()
+        claims = jwt.decode(authorization[7:], os.environ["JWT_SECRET_KEY"], algorithms=["HS256"],
+                            audience="photo-introspection", options={"require_exp": True, "require_iat": True})
+        if claims.get("token_hash") != _sha256_hex(body.token) or not 0 <= int(time.time()) - claims["iat"] <= 30:
+            raise ValueError()
+    except (JWTError, ValueError, KeyError, TypeError):
+        raise HTTPException(401, "Service authentication required")
+    db = await get_db()
+    try:
+        row = await (await db.execute(
+            "SELECT t.user_id,t.client_id,t.scope,t.expires_at FROM oauth_tokens t JOIN users u ON u.id=t.user_id "
+            "WHERE t.token_hash=? AND t.resource=? AND t.revoked=0 AND t.expires_at>?",
+            (_sha256_hex(body.token), PHOTO_RESOURCE, int(time.time() * 1000)),
+        )).fetchone()
+        from fastapi.responses import JSONResponse
+        if not row:
+            return JSONResponse({"active": False}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {
+                "active": True,
+                "iss": BASE,
+                "sub": str(row["user_id"]),
+                "client_id": row["client_id"],
+                "scope": row["scope"],
+                "resource": PHOTO_RESOURCE,
                 "exp": row["expires_at"] // 1000,
             },
             headers={"Cache-Control": "no-store"},
